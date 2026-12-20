@@ -1,0 +1,160 @@
+name: SillyTavern 稳定版
+on:
+  schedule:
+    - cron: '23 3 * * *'
+  workflow_dispatch:
+
+permissions: {}
+concurrency:
+  group: st-stable
+  cancel-in-progress: false
+
+jobs:
+  discover:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.latest.outputs.version }}
+      url: ${{ steps.latest.outputs.url }}
+    steps:
+      - id: latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          upstream=$(gh api repos/SillyTavern/SillyTavern/releases/latest)
+          tag=$(jq -er 'select(.draft == false and .prerelease == false) | .tag_name' <<< "$upstream")
+          [[ $tag =~ ^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          version=${tag#v}
+          url=$(jq -er '.zipball_url' <<< "$upstream")
+          [[ $url == "https://api.github.com/repos/SillyTavern/SillyTavern/zipball/$tag" ]]
+          code=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $GH_TOKEN" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/st-$version")
+          if [[ $code == 200 ]]; then exit 0; fi
+          [[ $code == 404 ]]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: discover
+    if: needs.discover.outputs.version != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.discover.outputs.version }}
+    outputs:
+      fingerprint: ${{ steps.prepare.outputs.fingerprint }}
+      tree: ${{ steps.prepare.outputs.tree }}
+      source: ${{ steps.smoke.outputs.source }}
+      deps: ${{ steps.smoke.outputs.deps }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: prepare
+        env:
+          URL: ${{ needs.discover.outputs.url }}
+        run: |
+          mkdir payload
+          curl -fsSL --retry 3 --proto '=https' "$URL" -o payload/source.zip
+          python3 -I build.py prepare "$VERSION"
+      - id: restore
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            payload/deps.zip
+            deps.sha256
+          key: verified-v1-${{ steps.prepare.outputs.fingerprint }}
+      - id: smoke
+        env:
+          HIT: ${{ steps.restore.outputs.cache-hit }}
+        run: |
+          if [[ $HIT == true ]]; then
+            test "$(sha256sum payload/deps.zip)" = "$(cat deps.sha256)"
+          else
+            rm -f payload/deps.zip deps.sha256
+          fi
+          python3 -I build.py smoke "$VERSION"
+          sha256sum payload/deps.zip > deps.sha256
+      - uses: actions/cache/save@v4
+        if: steps.restore.outputs.cache-hit != 'true'
+        with:
+          path: |
+            payload/deps.zip
+            deps.sha256
+          key: verified-v1-${{ steps.prepare.outputs.fingerprint }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified
+          path: payload/*.zip
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+          compression-level: 0
+
+  publish:
+    needs: [discover, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.discover.outputs.version }}
+    steps:
+      # 不签出代码、不解压上游压缩包，只核对两个文件的原始字节。
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified
+          path: payload
+      - name: 核对并生成清单
+        working-directory: payload
+        env:
+          SOURCE: ${{ needs.build.outputs.source }}
+          DEPS: ${{ needs.build.outputs.deps }}
+          TREE: ${{ needs.build.outputs.tree }}
+          FINGERPRINT: ${{ needs.build.outputs.fingerprint }}
+        run: |
+          for digest in "$SOURCE" "$DEPS" "$TREE" "$FINGERPRINT"; do
+            [[ $digest =~ ^[a-f0-9]{64}$ ]]
+          done
+          printf '%s  source.zip\n%s  deps.zip\n' "$SOURCE" "$DEPS" | sha256sum --check -
+          jq -cn '{schema:1,version:env.VERSION,node:"24.22.1",source:env.SOURCE,deps:env.DEPS,tree:env.TREE,fingerprint:env.FINGERPRINT}' > manifest.json
+      - name: 签名
+        working-directory: payload
+        env:
+          ST_RELEASE_KEY: ${{ secrets.ST_RELEASE_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          key=$(mktemp)
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$ST_RELEASE_KEY" > "$key"
+          unset ST_RELEASE_KEY
+          openssl rsa -in "$key" -check -noout
+          openssl pkey -in "$key" -pubout -outform DER | sha256sum | grep -q '^ebe2c353d084f0fa35b2c73a086bb5380a78cc59dccbb1f675935eb0b66339fe '
+          openssl dgst -sha256 -sign "$key" -out manifest.sig manifest.json
+          openssl dgst -sha256 -verify <(openssl rsa -in "$key" -pubout) -signature manifest.sig manifest.json
+      - name: 完整上传后再公开，手动重跑可续传草稿
+        working-directory: payload
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          files=(manifest.json manifest.sig source.zip deps.zip)
+          zip -0 offline.zip "${files[@]}"
+          tag="st-$VERSION"
+          if draft=$(gh release view "$tag" --json isDraft --jq .isDraft); then
+            if [[ $draft == false ]]; then exit 0; fi
+            [[ $draft == true ]]
+          else
+            gh release create "$tag" --draft --target "$GITHUB_SHA" --title "SillyTavern $VERSION" \
+              --notes '已通过 Linux 启动与接口预检，Android 兼容性以设备启动验收为准。'
+          fi
+          gh release upload "$tag" --clobber "${files[@]}" offline.zip
+          gh release edit "$tag" --draft=false
